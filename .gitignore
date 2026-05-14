@@ -32,6 +32,7 @@ documentation/jupyter_execute/
 private/
 *.DS_Store
 *DS_Store
+NEWWWWW/
 
 MANIFEST
 
