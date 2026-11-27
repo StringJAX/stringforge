@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.1.4 - 2026-11-27
+
 ### Added
 - `CatalogMismatchError` (in `stringforge.cy_io`, also importable as `stringforge.CatalogMismatchError`).
   - It is raised when a row read from a shard does not belong to the catalogue entry that points to it, or when the
