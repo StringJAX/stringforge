@@ -545,8 +545,8 @@ class ToricCYPhase(CYPhase):
         - ``h12`` is **not** needed for identification.  ``ks_id`` is the *global per-h11* KS
           emission index, so it is already unique within an ``h11`` (audited: ``#unique ks_id ==
           #rows`` in every built bucket, e.g. 568 078/568 078 at ``h11=10``), and ``h12`` is a
-          *function* of ``(h11, ks_id)``.  Do not confuse it with the *within-Hodge-pair* index
-          used by some other tooling (``hash_database``'s ``KS_index``), which does need both:
+          *function* of ``(h11, ks_id)``.  Do not confuse it with a *within-Hodge-pair* index
+          (a ``KS_index`` counted within one ``(h11, h12)``), which does need both:
           ``global ks_id = offset(h12) + within-pair index``.  If you pass ``h12`` it is used as
           a **cross-check** and a mismatch raises, which is the useful thing it can do here.
 

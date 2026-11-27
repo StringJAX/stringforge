@@ -23,8 +23,8 @@ After normalization the in-basis slice is a single clean convention for both
 datasets (:func:`in_basis_from_stored`), validated bit-for-bit against CYTools
 ``in_basis=True``.
 
-**Identifiers.** ``polytope_hash`` = ``sha256(repr(normal_form))`` (identical to
-``collect_ks_id_map.hash_poly`` / cornell-dev ``hash_database.db``);
+**Identifiers.** ``polytope_hash`` = ``sha256(repr(normal_form))`` (the hash with
+which the cy-database ``ks_id_map`` was built);
 ``wall_hash`` = ``sha256`` of the Wall data ``(h11, h12, canonical in-basis κ,
 canonical in-basis c₂)``; ``phase_id`` = ``"{dataset}:{h11}:{ks_id}:{triang_id}"``.
 ``triang_id`` is assigned as the deterministic rank under
@@ -78,9 +78,9 @@ def polytope_hash(p: "cytools.Polytope") -> str:  # noqa: F821 - runtime type
     r"""
     Canonical content hash of a polytope: ``sha256(repr(normal_form()))``.
 
-    Byte-for-byte the ``collect_ks_id_map.hash_poly`` / cornell-dev
-    ``hash_database.db`` convention, so the `ks_id_map` join and every
-    cross-dataset link (frst↔vex↔tdf) use one identical key.
+    Byte-for-byte the convention with which the cy-database ``ks_id_map``
+    was built, so the `ks_id_map` join and every cross-dataset link
+    (frst↔vex↔tdf) use one identical key.
     """
     return normal_form_hash(p.normal_form())
 

@@ -15,6 +15,8 @@ These use only pure helpers plus (where available) the local build, so they neve
 network. The data-backed tests skip when the local build is absent.
 """
 
+import os
+
 import numpy as np
 import pytest
 
@@ -73,7 +75,9 @@ def test_truncate_gv_passes_an_absent_family_through():
 # ---------------------------------------------------------------------------- #
 # data-backed tests (skip without the local build)
 # ---------------------------------------------------------------------------- #
-_LOCAL = "private/database/cy-database"
+# Relative to this file, so the data-backed tests also run when pytest is started from tests/.
+_LOCAL = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
+                      "private", "database", "cy-database")
 
 
 def _db(dataset):
