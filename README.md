@@ -215,7 +215,7 @@ If you find this work useful, please cite the companion paper as the **primary**
   author = {Schachner, Andreas},
   title = {StringForge: shared infrastructure for string-compactification workflows},
   year = {2026},
-  version = {0.1.3},
+  version = {0.1.4},
   url = {https://github.com/StringJAX/stringforge}
 }
 ```
