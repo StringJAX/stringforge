@@ -173,7 +173,9 @@ SCHEMA_CHANGELOG: Dict[int, str] = {
        "(ks_id, coni_class_id, coni_id) carrying the logical TDF link "
        "(triang_id, tdf_conifold_id); optional tag columns record "
        "curation and release-readiness metadata; schema.json carries a "
-       "TDF-compat fingerprint (tdf_schema_version, tdf_catalog_sha256).",
+       "TDF-compat fingerprint (tdf_schema_version, tdf_catalog_sha256).  "
+       "Note (2026-11-26): the published tdf catalog.parquet does not carry "
+       "'D3_tadpole'.",
 }
 
 class SchemaVersionError(RuntimeError):
@@ -193,6 +195,111 @@ class ValidationError(RuntimeError):
         """Initialise with message and optional per-solution diagnostic report."""
         super().__init__(message)
         self.report = report or []
+
+
+class CatalogMismatchError(RuntimeError):
+    r"""
+    Raised when a shard row does not carry the key that its catalogue entry
+    points to.
+
+    Rows are fetched by ``(shard_id, row_index)`` pointers stored in the
+    catalogue.  If the cached catalogue and the shards come from different
+    revisions of the database, a pointer can resolve to another model's row.
+    Without a check, that model's geometry would be returned silently.  The
+    same error is raised when the conifold shards read hold a different number
+    of a model's conifolds than the catalogue lists.
+    """
+
+
+def _as_integral(value: Any) -> Optional[int]:
+    r"""Return *value* as an ``int`` if it is an integral number, else ``None``.
+
+    Accepts Python and NumPy integers, and floats with an integral value
+    (``3.0``).  Rejects missing values (``None``, NaN, ``pd.NA``), non-integral
+    floats (``10.9``), strings and booleans.
+    """
+    if value is None or isinstance(value, (bool, np.bool_, str, bytes)):
+        return None
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return int(f) if np.isfinite(f) and f.is_integer() else None
+
+
+def _is_missing(value: Any) -> bool:
+    r"""Whether *value* is a missing scalar: ``None``, a float NaN, ``pd.NA`` or ``pd.NaT``."""
+    if value is None:
+        return True
+    if isinstance(value, (float, np.floating)):
+        return bool(np.isnan(value))
+    return type(value).__name__ in ("NAType", "NaTType")
+
+
+def _show_key(value: Any) -> str:
+    r"""Format a key value for a message: ``7884``, not ``np.int64(7884)``; non-integral values as ``repr``."""
+    i = _as_integral(value)
+    return repr(value) if i is None else str(i)
+
+
+def _check_row_key(row: Any, expected: Dict[str, Any], where: str) -> None:
+    r"""
+    **Description:**
+    Verify that a fetched shard row carries the expected primary-key values.
+
+    The row must carry every expected key column whose expected value is
+    present, and each must hold the same integral value.  A row that lacks one
+    of them cannot be told apart from a neighbouring row (in an
+    ``lcs_data/h11_N`` shard every row has ``h11 = N``), so it is refused.
+    Every published shard of ``tdf``, ``cicy`` and ``kklt`` carries its key
+    columns.
+
+    Args:
+        row: The fetched row (a ``pandas.Series`` or a mapping).
+        expected (dict): Key column -> expected value, e.g.
+            ``{"ks_id": 12, "triang_id": 0, "h11": 3}``.  Missing expected
+            values (``None``, NaN, ``pd.NA``, ``pd.NaT``) are not compared.
+            An expected value that is present but not an integral number (a
+            corrupt catalogue entry) counts as a mismatch.
+        where (str): Human-readable location of the row, used in the message
+            (e.g. ``"lcs_data/h11_3 shard 0 row 5"``).
+
+    Raises:
+        CatalogMismatchError: If a key column disagrees, if either side of a
+            comparison is not an integral number, if the row lacks a key
+            column whose expected value is present, or if every expected
+            value is missing.
+    """
+    keys = set(row.keys()) if hasattr(row, "keys") else set()
+    present = {c: w for c, w in expected.items() if not _is_missing(w)}
+    remedy = ("The cached catalogue and shards probably come from different revisions of "
+              "the database. Clear the cache of this database (for KKLT, also that of its "
+              "wrapped TDF database) and load again; for a local build, rebuild it.")
+    if not present:
+        raise CatalogMismatchError(
+            f"The catalogue entry for the row at {where} has no key value to check it "
+            f"against (all of {sorted(expected)} are missing)."
+        )
+    absent = sorted(c for c in present if c not in keys)
+    if absent:
+        raise CatalogMismatchError(
+            f"The row at {where} lacks the key column(s) {absent}, so it cannot be "
+            f"checked against its catalogue entry. {remedy}"
+        )
+    bad = {}
+    for col, want in present.items():
+        got = row[col]
+        want_i = _as_integral(want)
+        if want_i is None or _as_integral(got) != want_i:
+            bad[col] = (got, want)
+    if bad:
+        detail = ", ".join(f"{c}={_show_key(g)} (expected {_show_key(w)})"
+                           for c, (g, w) in bad.items())
+        raise CatalogMismatchError(
+            f"The row at {where} does not belong to the requested model: {detail}. {remedy}"
+        )
 
 
 def _require_pandas() -> Any:
@@ -1147,6 +1254,83 @@ class CYDatabase:
 
         return result
 
+    def _fetch_conifold_rows(
+        self,
+        entry: Any,
+        ks_id: Optional[int] = None,
+        triang_id: Optional[int] = None,
+        cicy_id: Optional[int] = None,
+        target_id: Optional[int] = None,
+    ) -> Any:
+        r"""
+        **Description:**
+        Fetch the rows of one model from the ``conifolds`` split.
+
+        The rows are selected by key, ``(ks_id, triang_id, h11)`` for ``tdf`` or
+        ``cicy_id`` for ``cicy``, starting at the catalogue's
+        ``conifold_shard_id``.  A model's rows can continue in the next shard,
+        which is read while fewer than the catalogue's ``n_conifolds`` rows
+        have been found, unless the conifold ``target_id`` has already been
+        found.  Shard ids are not contiguous, but a model that continues does
+        so in the shard with the next id.  A fetch error, such as a shard that
+        is missing from an offline cache, propagates unchanged.
+
+        Args:
+            entry (pandas.Series): The model's catalogue row (catalogue
+                convention), with ``h11``, ``n_conifolds`` and
+                ``conifold_shard_id``.
+            ks_id (int | None): Kreuzer-Skarke polytope index (tdf).
+            triang_id (int | None): Triangulation index (tdf).
+            cicy_id (int | None): CICY model index (cicy).
+            target_id (int | None): Stop as soon as this ``conifold_id`` is
+                found.  ``None`` reads every row of the model.
+
+        Returns:
+            pandas.DataFrame: The rows read; empty if ``n_conifolds`` is 0.
+
+        Raises:
+            CatalogMismatchError: If the shards read hold more rows of the model
+                than ``n_conifolds``, none at all, or fewer when every row was
+                needed (``target_id`` not found).
+        """
+        pd = _require_pandas()
+        n_cf = int(entry.get("n_conifolds", 0))
+        if n_cf <= 0:
+            return pd.DataFrame()
+        cat_h11 = int(entry["h11"])
+        split = f"conifolds/h11_{cat_h11}"
+
+        def mask(df: Any) -> Any:
+            if self.dataset != "tdf":
+                return df["cicy_id"] == cicy_id
+            m = (df["ks_id"] == ks_id) & (df["triang_id"] == triang_id)
+            return m & (df["h11"] == cat_h11) if "h11" in df.columns else m
+
+        first = shard_id = int(entry["conifold_shard_id"])
+        parts, n_found, target_found = [], 0, False
+        while n_found < n_cf:
+            if self.cache_mode == "persistent":
+                shard = self._fetch_shard(split, shard_id)
+                rows = shard[mask(shard)]
+            else:
+                rows = self._fetch_rows(split, shard_id, mask)
+            if len(rows) == 0:
+                break
+            parts.append(rows)
+            n_found += len(rows)
+            shard_id += 1
+            if target_id is not None and bool((rows["conifold_id"] == target_id).any()):
+                target_found = True
+                break
+        if n_found > n_cf or n_found == 0 or (n_found < n_cf and not target_found):
+            raise CatalogMismatchError(
+                f"The catalogue lists {n_cf} conifold(s) for this model, but the {split} "
+                f"shards read from {first} on hold {n_found}. The cached catalogue and shards "
+                f"probably come from different revisions of the database. Clear the cache of "
+                f"this database and load again; for a local build, rebuild it."
+            )
+        return pd.concat(parts)
+
     def _lookup(
         self,
         ks_id: Optional[int],
@@ -1159,10 +1343,11 @@ class CYDatabase:
         **Description:**
         Look up the catalog row for a given model primary key.
 
-        For ``tdf`` models the full primary key is
-        ``(h11, h12, ks_id, triang_id)``.  When ``h11`` and ``h12`` are
-        omitted, only ``(ks_id, triang_id)`` is used; if this yields multiple
-        matches an error is raised asking the caller to disambiguate.
+        For ``tdf`` models the primary key is ``(h11, ks_id, triang_id)``:
+        ``ks_id`` is unique only within one ``h11``, so ``(ks_id, triang_id)``
+        alone can match models at two values of ``h11``.  ``h12`` is accepted
+        as an extra check but is not needed.  When ``h11`` is omitted and the
+        pair matches several models, an error asks the caller to disambiguate.
 
         Args:
             ks_id (int | None): Kreuzer-Skarke polytope index (tdf only).
@@ -1176,8 +1361,10 @@ class CYDatabase:
 
         Raises:
             KeyError: If no matching row is found.
-            ValueError: If multiple rows match — supply ``h11`` and ``h12``
-                to disambiguate.
+            ValueError: If multiple rows match.  Supplying ``h11`` resolves it;
+                the message asks for both Hodge numbers, because callers in
+                the mirror convention (:class:`~stringforge.lcs_database.LCSDatabase`)
+                pass the catalogue ``h11`` as their ``h12``.
         """
         self._ensure_catalog()
         cat = self._catalog
@@ -1327,33 +1514,55 @@ class CYDatabase:
             has_gv (bool | None): If ``True``, return only models for which
                 Gopakumar-Vafa invariants are stored.
             D3_tadpole_max (int | None): Return only models whose D3-tadpole
-                is at most this value.
+                is at most this value.  Requires a ``D3_tadpole`` catalogue
+                column, which the published ``tdf`` catalogue does not have.
             **filters: Additional exact-match filters on catalog columns,
                 e.g. ``chi=-240``.
 
         Returns:
             pandas.DataFrame: Matching rows from the catalog.
+
+        Raises:
+            ValueError: If one of the named filters is given and its catalogue
+                column is absent (``has_conifolds`` / ``n_conifolds_min`` /
+                ``n_conifolds_max`` need ``n_conifolds``; ``has_gv`` needs
+                ``has_gv``; ``D3_tadpole_max`` needs ``D3_tadpole``).  In 0.1.3
+                and earlier such a filter was skipped silently, so the result
+                was not restricted by it.  An unknown column passed through
+                ``**filters`` still only warns and is skipped.
         """
         self._ensure_catalog()
+        cols = self._catalog.columns
+        for name, value, col in (
+            ("has_conifolds", has_conifolds, "n_conifolds"),
+            ("n_conifolds_min", n_conifolds_min, "n_conifolds"),
+            ("n_conifolds_max", n_conifolds_max, "n_conifolds"),
+            ("has_gv", has_gv, "has_gv"),
+            ("D3_tadpole_max", D3_tadpole_max, "D3_tadpole"),
+        ):
+            if value is not None and col not in cols:
+                raise ValueError(
+                    f"Cannot apply the filter `{name}`: the '{self.dataset}' catalogue "
+                    f"has no '{col}' column."
+                )
         mask = np.ones(len(self._catalog), dtype=bool)
 
         if h11 is not None:
             mask &= (self._catalog["h11"] == h11).values
         if h12 is not None:
             mask &= (self._catalog["h12"] == h12).values
-        if "n_conifolds" in self._catalog.columns:
-            if has_conifolds is not None:
-                if has_conifolds:
-                    mask &= (self._catalog["n_conifolds"] > 0).values
-                else:
-                    mask &= (self._catalog["n_conifolds"] == 0).values
-            if n_conifolds_min is not None:
-                mask &= (self._catalog["n_conifolds"] >= n_conifolds_min).values
-            if n_conifolds_max is not None:
-                mask &= (self._catalog["n_conifolds"] <= n_conifolds_max).values
-        if has_gv is not None and "has_gv" in self._catalog.columns:
+        if has_conifolds is not None:
+            if has_conifolds:
+                mask &= (self._catalog["n_conifolds"] > 0).values
+            else:
+                mask &= (self._catalog["n_conifolds"] == 0).values
+        if n_conifolds_min is not None:
+            mask &= (self._catalog["n_conifolds"] >= n_conifolds_min).values
+        if n_conifolds_max is not None:
+            mask &= (self._catalog["n_conifolds"] <= n_conifolds_max).values
+        if has_gv is not None:
             mask &= (self._catalog["has_gv"] == has_gv).values
-        if D3_tadpole_max is not None and "D3_tadpole" in self._catalog.columns:
+        if D3_tadpole_max is not None:
             mask &= (self._catalog["D3_tadpole"] <= D3_tadpole_max).values
         for col, val in filters.items():
             if col in self._catalog.columns:
@@ -1371,14 +1580,13 @@ class CYDatabase:
     ) -> Dict[str, Any]:
         r"""
         **Description:**
-        Fetch the polytope data for a model identified by ``(h11, ks_id)``,
-        optionally disambiguated by ``h12``.
+        Fetch the polytope data for a model identified by ``(h11, ks_id)``.
 
         Polytope data is stored per-polytope (not per-triangulation), so
         ``triang_id`` is not required: every triangulation of the same
-        polytope shares one row in the ``polytope`` parquet split.  When
-        multiple polytopes share the same ``(h11, ks_id)`` (which is rare),
-        pass ``h12`` to disambiguate.
+        polytope shares one row in the ``polytope`` parquet split.
+        ``(h11, ks_id)`` identifies a polytope uniquely; ``h12`` is accepted
+        as an extra check.
 
         Args:
             ks_id (int): Kreuzer-Skarke polytope index.
@@ -1396,6 +1604,8 @@ class CYDatabase:
                 catalog has no ``polytope`` split, or the matching row has
                 no polytope shard pointer.
             KeyError: If no row matches the supplied filters.
+            CatalogMismatchError: If the fetched polytope row carries a
+                different key than the catalogue entry that points to it.
         """
         if self.dataset != "tdf":
             raise ValueError(
@@ -1442,7 +1652,9 @@ class CYDatabase:
             poly_row = poly_shard.iloc[int(prid)]
         else:
             poly_row = self._fetch_row("polytope", int(psid), int(prid))
-            
+        _check_row_key(poly_row, {"ks_id": row.get("ks_id"), "h11": row.get("h11")},
+                       f"polytope shard {int(psid)} row {int(prid)}")
+
         poly_data = _parse_polytope_row(poly_row)
         points    = poly_data["polytope_points"]            # np.ndarray
         points    = np.array([list(x) for x in points])
@@ -1652,7 +1864,7 @@ class CICYDatabase(CYDatabase):
     Example usage::
 
         db = CICYDatabase()
-        rows = db.query(h11=1)
+        rows = db.query(h12=1)   # the stored h12 is h^{1,1}(X): the catalogue is mirror-convention
     """
 
     # Consumed by :meth:`CYDatabase.from_local` so that
@@ -1721,6 +1933,10 @@ def query_models(
 
     Returns:
         pandas.DataFrame: Matching rows from the catalog.
+
+    Raises:
+        ValueError: If a named filter is given whose catalogue column is
+            absent (see :meth:`CYDatabase.query`).
     """
     db = CYDatabase(dataset=dataset, cache_dir=cache_dir)
     return db.query(
@@ -1802,7 +2018,7 @@ __all__ = [
     # ----- constants & exceptions --------------------------------------------
     "HF_REPO_ID", "DEFAULT_CACHE_DIR", "VAULT_DIRNAME", "DEFAULT_VAULT_REPO",
     "SCHEMA_VERSION", "SCHEMA_CHANGELOG",
-    "SchemaVersionError", "ValidationError",
+    "SchemaVersionError", "ValidationError", "CatalogMismatchError",
     # ----- parsing helpers ---------------------------------------------------
     "_decode_array", "_parse_gv_row", "_parse_conifold_rows", "_parse_polytope_row",
     # ----- classes -----------------------------------------------------------

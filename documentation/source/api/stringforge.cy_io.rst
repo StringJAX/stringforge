@@ -24,6 +24,18 @@ persistence, see ``stringforge.lcs_database`` and ``stringforge.vacua_writer``.
     CICYDatabase
 
 
+Exceptions
+-----------------------------------
+
+.. autosummary::
+    :toctree: ../_autosummary
+    :template: custom-class-template.rst
+
+    CatalogMismatchError
+    SchemaVersionError
+    ValidationError
+
+
 Discovery
 -----------------------------------
 

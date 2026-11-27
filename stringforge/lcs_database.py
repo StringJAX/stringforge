@@ -37,6 +37,7 @@ from .cy_io import (
     ValidationError,
     DEFAULT_CACHE_DIR,
     _DATASET_CONFIGS,
+    _check_row_key,
     _decode_array,
     _parse_gv_row,
     _parse_conifold_rows,
@@ -216,7 +217,24 @@ class LCSDatabase(CYDatabase):
     # h12).  Every public method that accepts or returns h11/h12 swaps at
     # the boundary so the inside of the class continues to operate on
     # catalog-convention values.  See :func:`_swap_h_columns`.
+    #
+    # Sub-datasets in :data:`_NO_H_SWAP_DATASETS` (``cicy``) already store
+    # the mirror convention, so for them neither the filter arguments nor
+    # the returned columns are swapped.  In 0.1.3 and earlier ``query``,
+    # ``query_conifolds`` and ``info`` swapped unconditionally, so
+    # ``LCSDatabase(dataset="cicy").query(h12=1)`` filtered on h^{2,1}(X)
+    # and returned no rows.
     # ------------------------------------------------------------------
+    def _mirror_to_catalog(
+        self, h11: Optional[int], h12: Optional[int]
+    ) -> Tuple[Optional[int], Optional[int]]:
+        r"""Translate mirror-convention ``(h11, h12)`` into this catalogue's convention."""
+        return (h12, h11) if _needs_h_swap(self.dataset) else (h11, h12)
+
+    def _catalog_to_mirror(self, df: Any) -> Any:
+        r"""Relabel a catalogue-convention DataFrame into the mirror convention."""
+        return _swap_h_columns(df) if _needs_h_swap(self.dataset) else df
+
     def query(
         self,
         h11: Optional[int] = None,
@@ -233,21 +251,37 @@ class LCSDatabase(CYDatabase):
         Same semantics as :meth:`CYDatabase.query`, except both the
         ``h11`` / ``h12`` *filter kwargs* and the ``h11`` / ``h12``
         *columns of the returned DataFrame* are interpreted in the mirror
-        (jaxvacua) convention.  In particular::
+        (jaxvacua) convention.  For ``tdf``, whose catalogue is in the
+        catalogue convention::
 
-            LCSDatabase(...).query(h12=2)
+            LCSDatabase(dataset="tdf").query(h12=2)
 
-        returns the same rows as ``CYDatabase(...).query(h11=2)``, with
-        the two Hodge-number columns relabelled accordingly.
+        returns the same rows as ``CYDatabase(dataset="tdf").query(h11=2)``,
+        with the two Hodge-number columns relabelled accordingly.
+        (``kklt`` has its own :meth:`KKLTDatabase.query
+        <stringforge.kklt_database.KKLTDatabase.query>`.)
 
-        The catalog ``chi`` column is dropped from the returned DataFrame:
-        the catalog's :math:`\chi = 2(h^{1,1}_{\text{cat}} - h^{1,2}_{\text{cat}})`
-        flips sign under the mirror swap, so exposing it here would be
-        misleading.  This mirrors the ``chi=None`` line in :meth:`load`.
+        For ``cicy``, whose catalogue is already in the mirror convention,
+        nothing is swapped: ``query(h12=1)`` returns the CICYs with
+        :math:`h^{1,1}(X) = 1`, e.g. the quintic (``cicy_id=7890``), and the
+        ``h11``/``h12`` columns are those of ``CYDatabase(dataset="cicy").query``.
+
+        The catalog ``chi`` column is dropped from the returned DataFrame for
+        every sub-dataset, so that no sub-dataset returns a ``chi`` column.
+        For ``tdf`` the catalog's
+        :math:`\chi = 2(h^{1,1}_{\text{cat}} - h^{1,2}_{\text{cat}})` flips
+        sign under the mirror swap, so exposing it would be misleading.  This
+        mirrors the ``chi=None`` line in :meth:`load`.
+
+        Raises:
+            ValueError: If a named filter is given whose catalogue column is
+                absent (see :meth:`CYDatabase.query`).  An unknown keyword
+                filter only warns.
         """
+        cat_h11, cat_h12 = self._mirror_to_catalog(h11, h12)
         df = super().query(
-            h11=h12,
-            h12=h11,
+            h11=cat_h11,
+            h12=cat_h12,
             has_conifolds=has_conifolds,
             n_conifolds_min=n_conifolds_min,
             n_conifolds_max=n_conifolds_max,
@@ -255,7 +289,7 @@ class LCSDatabase(CYDatabase):
             D3_tadpole_max=D3_tadpole_max,
             **filters,
         )
-        return _swap_h_columns(df).drop(columns=["chi"], errors="ignore")
+        return self._catalog_to_mirror(df).drop(columns=["chi"], errors="ignore")
 
     def query_conifolds(
         self,
@@ -272,14 +306,15 @@ class LCSDatabase(CYDatabase):
         is dropped from the returned DataFrame for the same reason as in
         :meth:`query` (sign flip under the mirror swap).
         """
+        cat_h11, cat_h12 = self._mirror_to_catalog(h11, h12)
         df = super().query_conifolds(
-            h11=h12,
-            h12=h11,
+            h11=cat_h11,
+            h12=cat_h12,
             ncf=ncf,
             conifold_id=conifold_id,
             **filters,
         )
-        return _swap_h_columns(df).drop(columns=["chi"], errors="ignore")
+        return self._catalog_to_mirror(df).drop(columns=["chi"], errors="ignore")
 
     def get_polytope(  # type: ignore[override]
         self,
@@ -298,6 +333,8 @@ class LCSDatabase(CYDatabase):
 
         Raises:
             ValueError: If ``h12`` is omitted.
+            CatalogMismatchError: If the fetched polytope row carries a
+                different key than the catalogue entry that points to it.
         """
         if h12 is None:
             raise ValueError(
@@ -319,9 +356,11 @@ class LCSDatabase(CYDatabase):
 
         print(f"LCSDatabase — sub-dataset: '{self.dataset}' (mirror convention)")
         print(f"  Total models : {n_total:,}")
-        # Mirror convention: catalog h12 is reported as h11, and vice versa.
-        print(f"  h11 range    : {h12_min} – {h12_max}")
-        print(f"  h12 range    : {h11_min} – {h11_max}")
+        if _needs_h_swap(self.dataset):
+            # Catalogue convention: catalogue h12 is the mirror h11, and vice versa.
+            h11_min, h11_max, h12_min, h12_max = h12_min, h12_max, h11_min, h11_max
+        print(f"  h11 range    : {h11_min} – {h11_max}")
+        print(f"  h12 range    : {h12_min} – {h12_max}")
         if n_gv >= 0:
             print(f"  With GV data : {n_gv:,}  ({100*n_gv/n_total:.1f}%)")
         if n_cf >= 0:
@@ -354,13 +393,30 @@ class LCSDatabase(CYDatabase):
         Load a single Calabi-Yau model from the database and return it as an
         :class:`~jaxvacua.lcs.lcs_tree` object.
 
-        For ``tdf`` models the full primary key is
-        ``(h11, h12, ks_id, triang_id)``.  When ``h11`` and ``h12`` are
-        omitted the lookup falls back to ``(ks_id, triang_id)``; if that
-        combination is ambiguous a ``ValueError`` is raised asking you to
-        supply the Hodge numbers.
+        For ``tdf`` models the primary key is ``(ks_id, triang_id)`` together
+        with the catalogue :math:`h^{1,1}`, which in the mirror convention of
+        this method is the ``h12`` argument.  ``ks_id`` is unique only within
+        one :math:`h^{1,1}`, so if ``(ks_id, triang_id)`` alone matches several
+        models a ``ValueError`` asks you to supply the Hodge numbers.
 
         For ``cicy`` models, only ``cicy_id`` is required.
+
+        The ``lcs_data``, ``gv`` and ``polytope`` rows read from the shards
+        are checked against the key of their catalogue entry
+        (:class:`~stringforge.cy_io.CatalogMismatchError` on a mismatch), so
+        a catalogue and shards from different revisions cannot return another
+        model's geometry silently.  Rows of the ``extra`` split (not part of
+        the published dataset) are not checked.
+
+        With ``include_conifolds``, the model's conifold rows are read from its
+        catalogue ``conifold_shard_id``.  A model's rows can continue in the
+        next shard, which is read when the requested conifold (or, for
+        ``"all"``, one of the catalogue's ``n_conifolds``) has not been found
+        yet.  If the shards read hold more rows than ``n_conifolds``, none, or
+        too few, :class:`~stringforge.cy_io.CatalogMismatchError` is raised
+        (``CYDatabase._fetch_conifold_rows``).  A needed shard that cannot be
+        fetched raises the fetch error, as for any shard: ``FileNotFoundError``
+        if it is missing from an offline cache.
 
         Args:
             ks_id (int | None): Kreuzer-Skarke polytope index (required for
@@ -369,12 +425,12 @@ class LCSDatabase(CYDatabase):
                 ``dataset="tdf"``).
             cicy_id (int | None): CICY model index (required for
                 ``dataset="cicy"``).
-            h11 (int | None): Mirror :math:`h^{1,1}` (= catalog
+            h11 (int | None): Mirror :math:`h^{1,1}` (for ``tdf`` the catalog
                 :math:`h^{1,2}`).  Recommended for ``dataset="tdf"`` to
-                ensure a unique match.
-            h12 (int | None): Mirror :math:`h^{1,2}` (= catalog
+                ensure a unique match; not used for ``cicy``.
+            h12 (int | None): Mirror :math:`h^{1,2}` (for ``tdf`` the catalog
                 :math:`h^{1,1}`).  Recommended for ``dataset="tdf"`` to
-                ensure a unique match.
+                ensure a unique match; not used for ``cicy``.
             include_gv (bool): If ``True``, fetch and attach Gopakumar-Vafa
                 and Gromov-Witten invariants.  Defaults to ``False``.
             include_conifolds (bool | str): If ``True``, fetch all available
@@ -413,6 +469,12 @@ class LCSDatabase(CYDatabase):
             ValueError: If required primary-key arguments are missing, or if
                 the ``(ks_id, triang_id)`` pair matches multiple models and
                 ``h11``/``h12`` were not supplied.
+            CatalogMismatchError: If a fetched shard row carries a different
+                key than the catalogue entry that points to it, or (with
+                ``include_conifolds``) if the conifold shards read disagree with
+                the catalogue's ``n_conifolds``.
+            FileNotFoundError: If a needed shard is not in the cache and
+                ``offline=True``.
 
         Notes:
             ``h11`` / ``h12`` are interpreted in the *mirror* (jaxvacua)
@@ -437,6 +499,14 @@ class LCSDatabase(CYDatabase):
 
         # ---- Fetch LCS geometry data ----------------------------------------
         h11 = int(entry["h11"])
+        # The key every row fetched below must carry (catalogue convention).
+        # Same branch as `_lookup`: tdf, else cicy (KKLTDatabase overrides load;
+        # ToricCYDatabase is not an LCSDatabase).
+        if self.dataset == "tdf":
+            model_key = {"ks_id": entry.get("ks_id"), "triang_id": entry.get("triang_id"),
+                         "h11": entry.get("h11")}
+        else:
+            model_key = {"cicy_id": entry.get("cicy_id")}
         if self.cache_mode == "persistent":
             lcs_shard = self._fetch_shard(
                 f"lcs_data/h11_{h11}", int(entry["lcs_shard_id"])
@@ -448,6 +518,8 @@ class LCSDatabase(CYDatabase):
                 int(entry["lcs_shard_id"]),
                 int(entry["lcs_row_index"]),
             )
+        _check_row_key(lcs_row, model_key, f"lcs_data/h11_{h11} shard {int(entry['lcs_shard_id'])} "
+                                           f"row {int(entry['lcs_row_index'])}")
         kwargs = _parse_lcs_row(lcs_row, self.dataset)
 
         # ---- Optionally fetch extra data ------------------------------------
@@ -482,6 +554,8 @@ class LCSDatabase(CYDatabase):
                     poly_row   = poly_shard.iloc[int(_prid)]
                 else:
                     poly_row = self._fetch_row("polytope", int(_psid), int(_prid))
+                _check_row_key(poly_row, {"ks_id": entry.get("ks_id"), "h11": entry.get("h11")},
+                               f"polytope shard {int(_psid)} row {int(_prid)}")
                 poly_data  = _parse_polytope_row(poly_row)
                 kwargs["polytope_points"] = poly_data["polytope_points"]
                 if "polytope_data" in poly_data:
@@ -504,6 +578,8 @@ class LCSDatabase(CYDatabase):
                     _gv_split, int(entry["gv_shard_id"]),
                     int(entry["gv_row_index"]),
                 )
+            _check_row_key(gv_row, model_key, f"{_gv_split} shard {int(entry['gv_shard_id'])} "
+                                              f"row {int(entry['gv_row_index'])}")
             gv_data  = _parse_gv_row(gv_row)
             gvs = gv_data["GVs"]
             gws = gv_data["GWs"]
@@ -554,47 +630,33 @@ class LCSDatabase(CYDatabase):
 
 
         # ---- Optionally fetch conifold data --------------------------------
-        # Conifold shards are sharded by *catalog* h11 (the on-disk
-        # convention), so use the entry's original h11 before the mirror
-        # swap performed above.
-        _cat_h11 = int(entry["h11"])
+        # Conifold shards are bucketed by *catalog* h11 (the on-disk
+        # convention); `_fetch_conifold_rows` uses the entry's catalogue h11.
+        # For one requested conifold, a following shard is read only if the
+        # conifold is not in the catalogue shard; "all" reads every row.
         conifold_list = []
         if include_conifolds and int(entry.get("n_conifolds", 0)) > 0:
-            _cf_shard_id = int(entry["conifold_shard_id"])
-            _cf_split = f"conifolds/h11_{_cat_h11}"
-            if self.cache_mode == "persistent":
-                cf_shard = self._fetch_shard(_cf_split, _cf_shard_id)
+            if include_conifolds == "all":
+                _target = None
             else:
-                # For conifolds we need the full shard to filter by model
-                # ID, so use _fetch_rows with a mask function.
-                if self.dataset == "tdf":
-                    def _cf_mask(df):
-                        m = (df["ks_id"] == ks_id) & (df["triang_id"] == triang_id)
-                        if "h11" in df.columns:
-                            m = m & (df["h11"] == _cat_h11)
-                        return m
-                else:
-                    _cf_mask = lambda df: df["cicy_id"] == cicy_id
-                cf_rows = self._fetch_rows(_cf_split, _cf_shard_id, _cf_mask)
-                conifold_list = _parse_conifold_rows(cf_rows)
-
-            if self.cache_mode == "persistent":
-                if self.dataset == "tdf":
-                    mask = (
-                        (cf_shard["ks_id"]     == ks_id) &
-                        (cf_shard["triang_id"] == triang_id)
-                    )
-                    if "h11" in cf_shard.columns:
-                        mask = mask & (cf_shard["h11"] == _cat_h11)
-                    cf_rows = cf_shard[mask]
-                else:
-                    cf_rows = cf_shard[cf_shard["cicy_id"] == cicy_id]
-                conifold_list = _parse_conifold_rows(cf_rows)
+                _target = conifold_id if conifold_id is not None else 0
+            cf_rows = self._fetch_conifold_rows(
+                entry, ks_id=ks_id, triang_id=triang_id, cicy_id=cicy_id, target_id=_target,
+            )
+            conifold_list = _parse_conifold_rows(cf_rows)
 
         # ---- Construct lcs_tree --------------------------------------------
         from jaxvacua.lcs import lcs_tree
 
         _CF_EXTRA_KEYS = ("flop_edge", "one_face_divisors")
+
+        # Pass ``maximum_degree`` through as an int; 0 means no
+        # instanton-degree cutoff.  Set before the ``"all"`` branch, whose
+        # trees are built from these kwargs too (in 0.1.3 and earlier they missed it,
+        # and ``lcs_tree`` failed on ``None > 0`` in the coniLCS limit).
+        kwargs["maximum_degree"] = (
+            int(maximum_degree) if maximum_degree is not None else 0
+        )
 
         if include_conifolds == "all" and conifold_list:
             trees = []
@@ -636,12 +698,6 @@ class LCSDatabase(CYDatabase):
                 if cf_extra:
                     kwargs["extra_data"] = {**(kwargs.get("extra_data") or {}), **cf_extra}
 
-        # Pass ``maximum_degree`` through as an int; 0 means no
-        # instanton-degree cutoff.
-        kwargs["maximum_degree"] = (
-            int(maximum_degree) if maximum_degree is not None else 0
-        )
-
         return lcs_tree.from_dict(kwargs)
 
     def load_from_conifold_row(
@@ -665,8 +721,12 @@ class LCSDatabase(CYDatabase):
             tree = db.load_from_conifold_row(rows.iloc[0])
 
         Args:
-            row: A single-row result from :meth:`query_conifolds` (a
-                ``pandas.Series``).
+            row: A single-row result from this object's
+                :meth:`query_conifolds` (a ``pandas.Series``).  For ``tdf`` its
+                ``h11``/``h12`` are read and must be in the mirror convention,
+                as :meth:`query_conifolds` returns them; a catalogue-convention
+                row (e.g. from :meth:`CYDatabase.query_conifolds`) does not
+                match its model and raises ``KeyError``.
             include_gv (bool): Attach GV invariants.  Defaults to ``False``.
             conifold_basis (bool): Rotate to the conifold basis.  Defaults to
                 ``True``.
@@ -679,10 +739,16 @@ class LCSDatabase(CYDatabase):
         Returns:
             lcs_tree: The requested model with the selected conifold active.
         """
+        # ``(ks_id, triang_id)`` is unique only within one h11, so pass the
+        # row's Hodge numbers (mirror convention, as `query_conifolds`
+        # returns them) to make the lookup unambiguous.
+        is_tdf = self.dataset == "tdf"
         return self.load(
-            ks_id=int(row["ks_id"]) if self.dataset == "tdf" else None,
-            triang_id=int(row["triang_id"]) if self.dataset == "tdf" else None,
+            ks_id=int(row["ks_id"]) if is_tdf else None,
+            triang_id=int(row["triang_id"]) if is_tdf else None,
             cicy_id=int(row["cicy_id"]) if self.dataset == "cicy" else None,
+            h11=int(row["h11"]) if is_tdf and "h11" in row else None,
+            h12=int(row["h12"]) if is_tdf and "h12" in row else None,
             include_conifolds=True,
             conifold_id=int(row["conifold_id"]),
             conifold_basis=conifold_basis,
@@ -1015,11 +1081,15 @@ class LCSDatabase(CYDatabase):
         Args:
             n (int): Number of models to draw.
             h11 (int | None): Restrict sample to models with this mirror
-                :math:`h^{1,1}` (= catalog :math:`h^{1,2}`).
+                :math:`h^{1,1}` (for ``tdf`` the catalog :math:`h^{1,2}`;
+                ``cicy`` is stored in the mirror convention).
             h12 (int | None): Restrict sample to models with this mirror
-                :math:`h^{1,2}` (= catalog :math:`h^{1,1}`).  This is the
-                primary discriminator of small-modulus models.
+                :math:`h^{1,2}` (for ``tdf`` the catalog :math:`h^{1,1}`).
+                This is the primary discriminator of small-modulus models.
             has_conifolds (bool | None): Restrict to models with conifold data.
+                Like the other filters, it goes through :meth:`query`, so it
+                raises ``ValueError`` on a catalogue without the column
+                (``cicy``).
             has_gv (bool | None): Restrict to models with GV invariants.
             seed (int | None): Random seed for reproducibility.
             include_gv (bool): Attach GV invariants to each sampled model.
@@ -1041,7 +1111,8 @@ class LCSDatabase(CYDatabase):
 
         Raises:
             ValueError: If the filtered catalog contains fewer than ``n``
-                models.
+                models, or if a filter's catalogue column is absent (see
+                :meth:`query`).
         """
         subset = self.query(
             h11=h11, h12=h12,

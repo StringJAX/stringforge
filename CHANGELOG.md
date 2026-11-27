@@ -2,7 +2,79 @@
 
 ## [Unreleased]
 
+### Added
+- `CatalogMismatchError` (in `stringforge.cy_io`, also importable as `stringforge.CatalogMismatchError`).
+  - It is raised when a row read from a shard does not belong to the catalogue entry that points to it, or when the
+    conifold shards read disagree with the catalogue's count.
+  - Both usually mean that a local cache mixes two revisions of the database, or that a local build is
+    inconsistent. A shard that is simply missing from an offline cache raises `FileNotFoundError`, as before.
+  - See Fixed.
+
+### Fixed
+- **`LCSDatabase(dataset="cicy").query` filtered on the wrong Hodge number.**
+  - `query`, `query_conifolds` and `info` swapped `h11` and `h12` unconditionally. The `cicy` catalogue already
+    stores the mirror convention (`h11` = h²¹(X)), and `load` has been exempted since 0.1.2.
+  - So `query(h12=1)` returned no rows, although five CICYs, among them the quintic (`cicy_id=7890`), have
+    h¹¹(X) = 1.
+  - All three methods now follow `_NO_H_SWAP_DATASETS`, as `load` does. For `cicy` the returned `h11`/`h12` columns
+    now equal `CICYDatabase.query`'s. `tdf` is unchanged. The methods that filter through `query` (`sample`, and
+    `load_batch`, `load_model_batch` and `iter_model_batch` with filter keywords) return the corrected rows too.
+- **Loads check the key of the rows they read by pointer.** `LCSDatabase.load`, `CYDatabase.get_polytope` and the
+  `KKLTDatabase` loaders read shard rows by the catalogue's `(shard_id, row_index)` pointers.
+  - Each such row (lcs_data, gv, polytope, and the KKLT gv shards) must now carry the whole key of its catalogue
+    entry: `(h11, ks_id, triang_id)` for `tdf`, `cicy_id` for `cicy`, `(h11, ks_id)` for a polytope and
+    `(h11, ks_id, coni_class_id, coni_id)` for a KKLT gv row. A row that lacks a key column, or holds another
+    value, raises `CatalogMismatchError`.
+  - Before, a cached catalogue from another revision than its shards could return another model's geometry without
+    an error. Every published row carries its key, so no published row is refused.
+  - Not checked: rows of the `extra` split (not part of the published dataset) and `ToricCYDatabase.load`.
+- **Conifolds stored across two shards can be loaded.** `LCSDatabase.load(include_conifolds=...)` and
+  `KKLTDatabase.load_dataframes(include_conifold=True)` read only the model's catalogue `conifold_shard_id`.
+  - The conifold rows of 2,022 published `tdf` models continue in the next shard.
+  - So 5,638 of the 3,934,640 conifolds could not be loaded: `conifold_id=k` raised `KeyError`.
+  - Among them are the TDF conifolds of 53 of the 54,039 KKLT conifolds, so `KKLTDatabase.load` raised `KeyError`
+    for those.
+  - `load_dataframes` returned an incomplete `"conifold"` frame for 118 KKLT conifolds.
+  - Both now read the next shard when it is needed: for `include_conifolds="all"` and `load_dataframes`, until the
+    catalogue's `n_conifolds` rows are found; for a single conifold, only if it is not in the catalogue shard.
+  - If the shards read hold more rows than `n_conifolds`, none, or too few, `CatalogMismatchError` is raised. A
+    needed shard that cannot be fetched raises the fetch error, as for any shard (`FileNotFoundError` if it is
+    missing from an offline cache).
+- **`load(include_conifolds="all")` failed for every model with conifolds.** Its trees were built before
+  `maximum_degree` was set, so `lcs_tree` failed on `None > 0` in the coniLCS limit. It now returns one tree per
+  conifold.
+- **KKLT and conifold loads no longer fail on an ambiguous TDF key.** `KKLTDatabase.load` and
+  `LCSDatabase.load_from_conifold_row` looked up the TDF model by `(ks_id, triang_id)` alone. That pair is unique
+  only within one h¹¹, so "Multiple models match" was raised for 84 of the 54,039 KKLT conifolds (`load`) and for
+  5,903 of the 3,934,640 TDF conifold-catalogue rows (`load_from_conifold_row`). Both now pass the Hodge numbers,
+  in the mirror convention.
+- **Docstrings.**
+  - `CYDatabase._lookup` and `LCSDatabase.load` gave TDF's primary key as `(h11, h12, ks_id, triang_id)`; it is
+    `(h11, ks_id, triang_id)`.
+  - `get_polytope` said a repeated `(h11, ks_id)` is possible; it is unique.
+  - The `CICYDatabase` example used `query(h11=1)`, which matches no row; it is `query(h12=1)`.
+  - `load_from_conifold_row` now states that the row's Hodge numbers are read, in the mirror convention.
+  - Docstrings in three modules (`toric_db`, `toric_normalize`, `cy_phase`) no longer name a private build path,
+    repository or tool.
+  - The API reference lists the exceptions of `stringforge.cy_io`.
+
 ### Changed
+- **In the methods listed below, a named query filter whose catalogue column is absent now raises `ValueError`.**
+  In 0.1.3 and earlier it was skipped silently, so the result was not restricted by it (the other filters still
+  applied). `KKLTDatabase.query_classes` and `query_conifolds` are unchanged.
+  - `CYDatabase.query`, `LCSDatabase.query` and `query_models`: `D3_tadpole_max` needs a `D3_tadpole` column, which
+    the published `tdf` catalogue does not have. `has_conifolds` and `n_conifolds_min`/`_max` need `n_conifolds`,
+    which `cicy` does not have. `has_gv` needs `has_gv`.
+  - The same holds for every method that filters through `LCSDatabase.query`: `sample`, and `load_batch`,
+    `load_model_batch` and `iter_model_batch` with filter keywords. For example,
+    `LCSDatabase(dataset="cicy").sample(n=5, has_conifolds=True)` now raises.
+  - `KKLTDatabase.query_polytopes`: `Q_min`/`Q_max` need `Q`; `n_rigids_dual_min` needs `n_rigids_dual`;
+    `n_coni_classes_min`/`_max` need `n_coni_classes`. The published KKLT catalogue has all three.
+  - `KKLTDatabase.query` dropped `has_conifolds`, `has_gv`, `D3_tadpole_max` and `n_conifolds_min`/`_max` by design.
+    It now raises for them.
+  - An unknown column passed as a keyword filter still only warns and is skipped, as before.
+  - The tutorial `database_interface.ipynb` no longer passes `D3_tadpole_max`.
+  - **Callers that passed one of these filters to a catalogue without its column must drop it.**
 - The release workflow `.github/workflows/release.yml` is rewritten. The old one never published a release:
   every run (`v0.1.0` to `v0.1.3`) failed at authentication (see 0.1.3), and every version on PyPI was
   uploaded by hand. The new one, shared by the StringJAX packages, publishes through Trusted Publishing (no

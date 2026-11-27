@@ -7,7 +7,7 @@ which the toric sub-dataset does not have, so the whole catalogue layer is **rep
 than extended** and every inherited member that assumes the monolithic layout is explicitly
 closed (see :meth:`query_conifolds`). What *is* reused is the download/cache machinery.
 
-The toric layout (built by ``private/database/frst_vex_merge/build_toric_database.py``) stores
+The toric layout (built by the cy-database build pipeline, which is not part of this package) stores
 everything as per-h11 **sharded** parts, so the catalog is never loaded whole:
 
 - **Point lookups are O(1)** via the per-h11 ``_ksid_index`` (``ks_id → (part, row0, n)``):

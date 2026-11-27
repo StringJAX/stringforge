@@ -46,6 +46,7 @@ import numpy as np
 from .cy_io import (
     HF_REPO_ID,
     _DATASET_CONFIGS,
+    _check_row_key,
     _require_pandas,
 )
 from .lcs_database import LCSDatabase, _swap_h_columns
@@ -695,9 +696,27 @@ class KKLTDatabase(LCSDatabase):
             because its sign is inverted under the mirror swap;
             recompute as ``chi = 2 * (h11 - h12)`` from the mirrored
             columns if needed.
+
+        Raises:
+            ValueError: If ``Q_min``, ``Q_max``, ``n_rigids_dual_min``,
+                ``n_coni_classes_min`` or ``n_coni_classes_max`` is given and
+                its catalogue column is absent.
         """
         self._ensure_catalog()
         cat = self._catalog
+        # A named filter whose column is absent raises (in 0.1.3 and earlier
+        # it was skipped without a warning, so the result was not restricted).
+        for name, value, col in (
+            ("Q_min", Q_min, "Q"), ("Q_max", Q_max, "Q"),
+            ("n_rigids_dual_min", n_rigids_dual_min, "n_rigids_dual"),
+            ("n_coni_classes_min", n_coni_classes_min, "n_coni_classes"),
+            ("n_coni_classes_max", n_coni_classes_max, "n_coni_classes"),
+        ):
+            if value is not None and col not in cat.columns:
+                raise ValueError(
+                    f"Cannot apply the filter `{name}`: the KKLT polytope catalog has "
+                    f"no '{col}' column."
+                )
         mask = np.ones(len(cat), dtype=bool)
 
         # Mirror swap at the boundary.
@@ -705,15 +724,15 @@ class KKLTDatabase(LCSDatabase):
             mask &= (cat["h12"] == h11).values
         if h12 is not None:
             mask &= (cat["h11"] == h12).values
-        if Q_min is not None and "Q" in cat.columns:
+        if Q_min is not None:
             mask &= (cat["Q"] >= Q_min).values
-        if Q_max is not None and "Q" in cat.columns:
+        if Q_max is not None:
             mask &= (cat["Q"] <= Q_max).values
-        if n_rigids_dual_min is not None and "n_rigids_dual" in cat.columns:
+        if n_rigids_dual_min is not None:
             mask &= (cat["n_rigids_dual"] >= n_rigids_dual_min).values
-        if n_coni_classes_min is not None and "n_coni_classes" in cat.columns:
+        if n_coni_classes_min is not None:
             mask &= (cat["n_coni_classes"] >= n_coni_classes_min).values
-        if n_coni_classes_max is not None and "n_coni_classes" in cat.columns:
+        if n_coni_classes_max is not None:
             mask &= (cat["n_coni_classes"] <= n_coni_classes_max).values
         for col, val in filters.items():
             if col in cat.columns:
@@ -742,18 +761,34 @@ class KKLTDatabase(LCSDatabase):
     ) -> Any:
         r"""Alias for :meth:`query_polytopes`.
 
-        Inherited :class:`~stringforge.lcs_database.LCSDatabase` filters
-        (``has_conifolds``, ``has_gv``, ``D3_tadpole_max``,
-        ``n_conifolds_min``, ``n_conifolds_max``) are silently dropped:
-        the KKLT polytope-grain catalog does not carry the columns those
-        filters rely on.  Use :meth:`query_conifolds` or
-        :meth:`query_classes` for per-conifold / per-class views.
+        The inherited :class:`~stringforge.lcs_database.LCSDatabase` filters
+        ``has_conifolds``, ``has_gv``, ``D3_tadpole_max``, ``n_conifolds_min``
+        and ``n_conifolds_max`` cannot be applied here: the KKLT polytope-grain
+        catalog does not carry the columns they rely on.  Passing one of them
+        raises.  In 0.1.3 and earlier they were dropped silently, so the result
+        was not restricted by them.  The supported filters are those of
+        :meth:`query_polytopes` (e.g. ``Q_min``, ``Q_max``,
+        ``n_coni_classes_min``); :meth:`query_conifolds` and
+        :meth:`query_classes` give per-conifold / per-class views.
+
+        Raises:
+            ValueError: If one of the five filters above is given (not
+                ``None``), or if :meth:`query_polytopes` raises for a
+                forwarded filter whose catalogue column is absent.
         """
-        drop_keys = {
+        unsupported = (
             "has_conifolds", "n_conifolds_min", "n_conifolds_max",
             "has_gv", "D3_tadpole_max",
-        }
-        forwarded = {k: v for k, v in filters.items() if k not in drop_keys}
+        )
+        given = sorted(k for k in unsupported if filters.get(k) is not None)
+        if given:
+            raise ValueError(
+                f"KKLTDatabase.query cannot apply the filter(s) {', '.join(given)}: the KKLT "
+                f"polytope-grain catalog has no column for them. Use query_conifolds() or "
+                f"query_classes() for per-conifold or per-class views, or the filters of "
+                f"query_polytopes() (Q_min, Q_max, n_rigids_dual_min, n_coni_classes_min/max)."
+            )
+        forwarded = {k: v for k, v in filters.items() if k not in unsupported}
         return self.query_polytopes(h11=h11, h12=h12, **forwarded)
 
     def query_classes(
@@ -1128,6 +1163,8 @@ class KKLTDatabase(LCSDatabase):
         Raises:
             KeyError: No matching row in the conifold catalog.
             ValueError: Ambiguous key without ``h12``.
+            CatalogMismatchError: If the fetched GV row carries a different
+                key than the conifold-catalogue entry that points to it.
         """
         from .cy_io import _parse_gv_row
 
@@ -1148,6 +1185,11 @@ class KKLTDatabase(LCSDatabase):
             gv_row = shard.iloc[int(rw_idx)]
         else:
             gv_row = self._fetch_row(split, int(sh_id), int(rw_idx))
+        _check_row_key(
+            gv_row,
+            {k: row.get(k) for k in ("ks_id", "coni_class_id", "coni_id", "h11")},
+            f"kklt {split} shard {int(sh_id)} row {int(rw_idx)}",
+        )
 
         gv_data = _parse_gv_row(gv_row)
 
@@ -1266,6 +1308,12 @@ class KKLTDatabase(LCSDatabase):
                 ``tdf_status="orphaned"``, ``gv_source`` is invalid, or
                 the ``(h11, ks_id, coni_class_id, coni_id)`` quad is
                 ambiguous and ``h12`` was not supplied.
+            CatalogMismatchError: If a fetched shard row carries a different
+                key than the catalogue entry that points to it, or if the TDF
+                conifold shards read disagree with the catalogue's
+                ``n_conifolds``.
+            FileNotFoundError: If a needed shard is not in the cache and
+                ``offline=True``.
         """
         if (h11 is None or ks_id is None
                 or coni_class_id is None or coni_id is None):
@@ -1288,10 +1336,14 @@ class KKLTDatabase(LCSDatabase):
 
         # Path A: include_gv=False, or include_gv=True with gv_source=tdf.
         # Either way, the wrapped TDF database produces the tree directly.
+        # ``(ks_id, triang_id)`` is unique only within one h11, so the TDF
+        # lookup gets the linked model's Hodge numbers (mirror convention).
         if not include_gv or effective == "tdf":
             return self.tdf.load(
                 ks_id              = link["ks_id"],
                 triang_id          = link["triang_id"],
+                h11                = link["h11_mirror"],
+                h12                = link["h12_mirror"],
                 include_gv         = include_gv,
                 include_conifolds  = True,
                 conifold_id        = link["tdf_conifold_id"],
@@ -1307,6 +1359,8 @@ class KKLTDatabase(LCSDatabase):
         tree = self.tdf.load(
             ks_id              = link["ks_id"],
             triang_id          = link["triang_id"],
+            h11                = link["h11_mirror"],
+            h12                = link["h12_mirror"],
             include_gv         = False,
             include_conifolds  = True,
             conifold_id        = link["tdf_conifold_id"],
@@ -1440,7 +1494,8 @@ class KKLTDatabase(LCSDatabase):
                 (auto-select).  Ignored when ``include_gv=False``.
             include_conifold (bool): If ``True`` (default), include all
                 conifold-shard rows for the underlying TDF triangulation
-                under key ``"conifold"``.
+                under key ``"conifold"``, also where they continue in the
+                next shard.
             include_polytope (bool): If ``True``, include the TDF
                 polytope row under key ``"polytope"``.  Defaults to
                 ``False`` (the polytope shard can be large).
@@ -1470,6 +1525,12 @@ class KKLTDatabase(LCSDatabase):
             KeyError: If the KKLT key is not in the conifold catalog.
             ValueError: If the row is ``tdf_status="orphaned"`` or the
                 key is ambiguous and ``h12`` was not supplied.
+            CatalogMismatchError: If a fetched lcs, GV or polytope row
+                carries a different key than the catalogue entry that points
+                to it, or (with ``include_conifold``) if the TDF conifold
+                shards read disagree with the catalogue's ``n_conifolds``.
+            FileNotFoundError: If a needed shard is not in the cache and
+                ``offline=True``.
         """
         pd = _require_pandas()
         link = self._resolve_kklt_to_tdf(
@@ -1532,6 +1593,9 @@ class KKLTDatabase(LCSDatabase):
             out["lcs"] = lcs_shard.iloc[lcs_rw_idx]
         else:
             out["lcs"] = tdf._fetch_row(lcs_split, lcs_sh_id, lcs_rw_idx)
+        tdf_key = {k: tdf_row.get(k) for k in ("ks_id", "triang_id", "h11")}
+        _check_row_key(out["lcs"], tdf_key,
+                       f"tdf {lcs_split} shard {lcs_sh_id} row {lcs_rw_idx}")
 
         # ----- GV row -------------------------------------------------
         if include_gv:
@@ -1549,6 +1613,11 @@ class KKLTDatabase(LCSDatabase):
                     out["gv"] = gv_shard.iloc[gv_rw_idx]
                 else:
                     out["gv"] = self._fetch_row(gv_split, gv_sh_id, gv_rw_idx)
+                _check_row_key(
+                    out["gv"],
+                    {k: cf_row.get(k) for k in ("ks_id", "coni_class_id", "coni_id", "h11")},
+                    f"kklt {gv_split} shard {gv_sh_id} row {gv_rw_idx}",
+                )
             else:  # "tdf"
                 gv_sh_id  = tdf_row.get("gv_shard_id")
                 gv_rw_idx = tdf_row.get("gv_row_index")
@@ -1566,19 +1635,21 @@ class KKLTDatabase(LCSDatabase):
                         out["gv"] = tdf._fetch_row(
                             tdf_gv_split, int(gv_sh_id), int(gv_rw_idx),
                         )
+                    _check_row_key(out["gv"], tdf_key,
+                                   f"tdf {tdf_gv_split} shard {int(gv_sh_id)} "
+                                   f"row {int(gv_rw_idx)}")
 
         # ----- Conifold rows (per-triangulation) -----------------------
         if include_conifold:
             cf_sh_id = tdf_row.get("conifold_shard_id")
             if cf_sh_id is not None and not pd.isna(cf_sh_id):
-                cf_split = f"conifolds/h11_{cat_h11}"
-                cf_shard = tdf._fetch_shard(cf_split, int(cf_sh_id))
-                # Filter to this triangulation only
-                cf_mask_tdf = (
-                    (cf_shard["ks_id"]     == link["ks_id"])
-                    & (cf_shard["triang_id"] == link["triang_id"])
-                )
-                out["conifold"] = cf_shard[cf_mask_tdf].reset_index(drop=True)
+                # Every row of this triangulation, also where they continue in
+                # the next shard.  In 0.1.3 and earlier only the catalogue shard
+                # was read, so for some models the frame lacked conifolds, at
+                # times the linked one.
+                out["conifold"] = tdf._fetch_conifold_rows(
+                    tdf_row, ks_id=link["ks_id"], triang_id=link["triang_id"],
+                ).reset_index(drop=True)
 
         # ----- Polytope row -------------------------------------------
         if include_polytope:
@@ -1593,6 +1664,9 @@ class KKLTDatabase(LCSDatabase):
                     out["polytope"] = tdf._fetch_row(
                         "polytope", int(poly_sh_id), int(poly_rw_idx),
                     )
+                _check_row_key(out["polytope"],
+                               {k: tdf_row.get(k) for k in ("ks_id", "h11")},
+                               f"tdf polytope shard {int(poly_sh_id)} row {int(poly_rw_idx)}")
 
         return out
 
