@@ -44,9 +44,9 @@ dedicated repository**. This vault is limited to the flux
 (complex-structure + dilaton) sector; the overall Calabi–Yau volume is left
 unfixed (see the mass-units note in §3.2).
 
-Maintained for use with the [`stringforge`](https://github.com/aschachner/stringforge)
+Maintained for use with the [`stringforge`](https://github.com/StringJAX/stringforge)
 package (database/vault I/O) together with
-[`jaxvacua`](https://github.com/aschachner/jaxvacua) (flux-vacuum physics), but
+[`jaxvacua`](https://github.com/StringJAX/jaxvacua) (flux-vacuum physics), but
 the parquet schema is library-agnostic — any tool that can read Apache Arrow can
 consume the data.
 
@@ -549,10 +549,10 @@ Users browsing the catalogue use `db.list_hub_vacua(...)` which reads
 
 - **Geometry catalogue:** [`aschachner/cy-database`](https://huggingface.co/datasets/aschachner/cy-database)
   — intersection numbers, $c_2$, Kähler cone, GV/GW invariants, conifold data.
-- **Code (database/vault I/O):** [`aschachner/stringforge`](https://github.com/aschachner/stringforge)
+- **Code (database/vault I/O):** [`StringJAX/stringforge`](https://github.com/StringJAX/stringforge)
   — `LCSDatabase`, the vault writer, and the server-side `vacuavault` validation /
   catalogue tooling.
-- **Code (physics):** [`aschachner/jaxvacua`](https://github.com/aschachner/jaxvacua)
+- **Code (physics):** [`StringJAX/jaxvacua`](https://github.com/StringJAX/jaxvacua)
   — flux vacuum generation, period integration, and post-selection.
 
 ---

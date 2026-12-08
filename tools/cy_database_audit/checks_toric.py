@@ -361,7 +361,7 @@ def toric_class_counts(ctx) -> Outcome:
     return out
 
 
-_ABS = re.compile(r"^(/Users/|/home/|/project/|/opt/|/scratch/|[A-Za-z]:\\)")
+_ABS = re.compile(r"^(/|~/|[A-Za-z]:[\\/])")  # an absolute path (POSIX, home-relative or Windows)
 
 
 @check("toric.provenance", "toric: provenance.json (absolute paths; the recorded CYTools revision)")
